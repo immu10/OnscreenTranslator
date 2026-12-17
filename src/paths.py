@@ -1,10 +1,10 @@
 """Where the app reads/writes runtime state.
 
 Portable layout: everything (settings, model cache, OCR models) lives inside
-the app folder. In dev that's the project directory; when frozen by
-PyInstaller that's the folder containing the exe. Recipient must therefore
-unzip the exe somewhere user-writable (Documents, Desktop, etc.) — not
-Program Files.
+the app folder. In dev that's the project root (this file lives in src/, one
+level below it); when frozen by PyInstaller that's the folder containing the
+exe. Recipient must therefore unzip the exe somewhere user-writable
+(Documents, Desktop, etc.) — not Program Files.
 """
 
 import os
@@ -20,7 +20,8 @@ def app_dir():
     """Folder containing the exe (frozen) or the project root (dev)."""
     if is_frozen():
         return os.path.dirname(os.path.abspath(sys.executable))
-    return os.path.dirname(os.path.abspath(__file__))
+    # This file lives in <project root>/src/paths.py — go up one level.
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def settings_file():

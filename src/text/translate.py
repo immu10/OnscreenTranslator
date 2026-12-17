@@ -7,11 +7,13 @@ os.environ.setdefault("HF_HOME", hf_cache_dir())
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM, BitsAndBytesConfig
 
-# Current: 7B + bitsandbytes 4-bit. Slower (~3 tok/s) but uses few-shot examples
-# as guidance rather than copy-paste menu (3B failure mode).
-# Faster swap once autoawq installs: change MODEL_NAME to "Qwen/Qwen2.5-7B-Instruct-AWQ"
+# Current: Qwen3-8B + bitsandbytes 4-bit. Qwen3's chat template defaults to
+# "thinking mode" (emits <think>...</think> reasoning before the answer) —
+# we force it off below via enable_thinking=False, since MAX_NEW_TOKENS is
+# sized for a short direct translation, not a reasoning trace.
+# Faster swap once autoawq installs: change MODEL_NAME to an AWQ build
 # and switch _load() to the AWQ path (no BitsAndBytesConfig, just torch_dtype=float16).
-MODEL_NAME = "Qwen/Qwen2.5-7B-Instruct"
+MODEL_NAME = "Qwen/Qwen3-8B"
 MAX_NEW_TOKENS = 96
 
 SYSTEM_PROMPT = (
@@ -116,6 +118,7 @@ def translate(text):
             return_tensors="pt",
             add_generation_prompt=True,
             return_dict=True,
+            enable_thinking=False,
         )
         input_ids = enc["input_ids"].to(_device)
         attention_mask = enc["attention_mask"].to(_device)

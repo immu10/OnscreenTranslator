@@ -1,4 +1,4 @@
-# OnscreenTranslator
+# Onscreen Translator
 
 Real-time Korean-to-English screen translator. Captures your monitor, detects text
 on-screen via OCR, translates it with a local LLM, and overlays the English
@@ -34,8 +34,8 @@ swapping tabs to a separate translator.
 ## Overview
 
 Captures your chosen monitor region, runs Korean OCR on each frame's text
-boxes, translates each new phrase locally with a 4-bit-quantized Qwen 2.5
-7B chat model (no cloud API), and floats the English result beside the
+boxes, translates each new phrase locally with a 4-bit-quantized Qwen3
+8B chat model (no cloud API), and floats the English result beside the
 source text in a transparent click-through overlay. Built for reading
 Korean wuxia/manhwa webnovels alongside the page rather than swapping
 tabs to a separate translator.
@@ -58,7 +58,7 @@ Designed to be:
 |-------|------|-----------------|
 | Screen capture | `dxcam` (DXGI Desktop Duplication) | GPU-backed, lowest-latency Windows path; supports per-region capture |
 | OCR detect + recognize | `easyocr` (PyTorch) | Solid Korean accuracy, single-package install |
-| LLM translation | `Qwen2.5-7B-Instruct` + `bitsandbytes` nf4 4-bit | Strong Korean→English; ~5 GB VRAM |
+| LLM translation | `Qwen3-8B` + `bitsandbytes` nf4 4-bit | Strong Korean→English; ~8 GB VRAM |
 | Inference runtime | `transformers` + `torch` (CUDA 12.1) | Standard HF stack, `AutoModelForCausalLM` API |
 | Overlay UI | `PyQt6` transparent click-through `QWidget` | Native widgets, per-pixel alpha, click-through via `Qt.WindowTransparentForInput` |
 | Floating handle + tray | `PyQt6` (`QSystemTrayIcon`, custom `QWidget`) | Discord-overlay-style draggable button, plus tray fallback |
@@ -119,13 +119,13 @@ behind on stale crops.
    │   • cv2.resize cubic upscale (ocr_upscale)                      │    │
    │   • EasyOCR.recognize() on the crop                             │    │
    │   • translation_cache hit? → reuse                              │    │
-   │   • else → translate() through Qwen 7B (bnb nf4)                │    │
+   │   • else → translate() through Qwen 8B (bnb nf4)                │    │
    │   • IoU back-match → patch the right entry in results ──────────┼────┘
    └────────────────────┬───────────────────────┬────────────────────┘
                         │                       │
                         ▼                       ▼
             ╔══════════════════════════╗   ┌──────────────────────┐
-            ║   translation_cache      ║   │   Qwen 2.5 7B 4-bit  │
+            ║   translation_cache      ║   │   Qwen3 8B 4-bit     │
             ║      ko → en  (dict)     ║   │   bnb nf4 / CUDA     │
             ╚══════════════════════════╝   └──────────────────────┘
 
@@ -148,7 +148,7 @@ Per-stage detail:
   forward so the overlay stays stable across small camera jitter.
 - **Recognition** — EasyOCR's Korean recognizer runs on the full-res crop of
   each new box (optional 2× cubic upscale for stylized fonts).
-- **Translation** — Qwen2.5-7B-Instruct in 4-bit (bitsandbytes nf4) on local
+- **Translation** — Qwen3-8B in 4-bit (bitsandbytes nf4) on local
   CUDA. Content-keyed cache eliminates re-translation of repeated phrases.
 - **Display** — PyQt6 transparent click-through overlay floats English text
   beside each box (auto-positions right/left/below/above to stay on-screen),
@@ -162,15 +162,15 @@ Per-stage detail:
 
 | Path | Role |
 |------|------|
-| [main.py](main.py) | Orchestration: threads, shared state, `main()`, GPU check |
-| [paths.py](paths.py) | Portable path helpers (exe folder when frozen, project root in dev) |
-| [screen/stream.py](screen/stream.py) | `Stream` class wrapping dxcam with region cropping |
-| [text/ocr.py](text/ocr.py) | EasyOCR backend: `detect()` and `recognize()` |
-| [text/translate.py](text/translate.py) | Qwen 4-bit loading + `translate()` + `warmup()` |
-| [ui/overlay.py](ui/overlay.py) | PyQt6 click-through overlay + floating handle + tray |
-| [ui/settings.py](ui/settings.py) | Persistent settings dialog + region picker |
-| [ui/logs.py](ui/logs.py) | stdout/stderr ring buffer + live log viewer |
-| [ui/splash.py](ui/splash.py) | tkinter splash shown during model warmup |
+| [src/main.py](src/main.py) | Orchestration: threads, shared state, `main()`, GPU check |
+| [src/paths.py](src/paths.py) | Portable path helpers (exe folder when frozen, project root in dev) |
+| [src/screen/stream.py](src/screen/stream.py) | `Stream` class wrapping dxcam with region cropping |
+| [src/text/ocr.py](src/text/ocr.py) | EasyOCR backend: `detect()` and `recognize()` |
+| [src/text/translate.py](src/text/translate.py) | Qwen 4-bit loading + `translate()` + `warmup()` |
+| [src/ui/overlay.py](src/ui/overlay.py) | PyQt6 click-through overlay + floating handle + tray |
+| [src/ui/settings.py](src/ui/settings.py) | Persistent settings dialog + region picker |
+| [src/ui/logs.py](src/ui/logs.py) | stdout/stderr ring buffer + live log viewer |
+| [src/ui/splash.py](src/ui/splash.py) | tkinter splash shown during model warmup |
 | [run/run.ps1](run/run.ps1) / [run/run.sh](run/run.sh) | Wrappers that timestamp output to `logs/` |
 | [OnscreenTranslator.spec](OnscreenTranslator.spec) | PyInstaller spec for the .exe build |
 
@@ -198,11 +198,11 @@ header comment for the rationale.
 ```powershell
 .\run\run.ps1   # PowerShell — also pipes all output into logs/run-<timestamp>.log
 # or
-python main.py  # plain
+python src/main.py  # plain
 ```
 
 On first run, downloads to the app folder:
-- Qwen2.5-7B-Instruct safetensors (~5 GB) into `.hf_cache/`
+- Qwen3-8B safetensors (~16 GB) into `.hf_cache/`
 - EasyOCR Korean recognizer (~80 MB) into `.easyocr/`
 
 A tkinter splash window shows live status (tqdm progress bars are parsed
@@ -231,7 +231,7 @@ the capture stream in place.
 | `ocr_upscale` | live | Per-crop cubic upscale before recognition (helps stylized fonts) |
 
 Engine constants (queue depth, IoU threshold, gap ratios for box merging) are
-still at the top of [main.py](main.py) if you need to tune them.
+still at the top of [src/main.py](src/main.py) if you need to tune them.
 
 ## Building an .exe
 
@@ -264,7 +264,7 @@ is ~2–3 GB.
    next to the exe.
 4. Double-click `OnscreenTranslator.exe`.
 5. SmartScreen will warn — they click "More info" → "Run anyway".
-6. On first launch, the splash window appears and the Qwen weights (~5 GB)
+6. On first launch, the splash window appears and the Qwen weights (~16 GB)
    download to `.hf_cache/` next to the exe. Takes 10+ minutes depending
    on connection.
 7. Subsequent launches: ~30 s warmup, then the floating green "T" handle
@@ -273,9 +273,9 @@ is ~2–3 GB.
 ### Recipient requirements
 
 - Windows 11
-- NVIDIA GPU with ≥8 GB VRAM (currently same class as developer's GPU (4070S))
+- NVIDIA GPU with ≥12 GB VRAM (currently same class as developer's GPU (4070S))
 - NVIDIA driver R535 or newer (`nvidia-smi` to check)
-- ~7 GB free disk space (model + cache)
+- ~18 GB free disk space (model + cache)
 
 If their GPU/driver doesn't qualify, the app shows a MessageBox and exits
 cleanly instead of crashing.
@@ -302,7 +302,7 @@ On an RTX 4070 SUPER, current pipeline:
 
 - Detection: ~100 ms/frame at 720p input
 - Recognition: ~70 ms/crop (2× upscaled)
-- Translation: ~2 s per new phrase (Qwen 7B + bnb 4-bit @ ~3 tok/s)
+- Translation: ~1-2 s per new phrase (Qwen3 8B + bnb 4-bit @ ~7-8 tok/s)
 - Cache hits: ~free (dict lookup)
 
 Translation dominates wall-clock by far. Speedups not yet applied:
@@ -322,7 +322,7 @@ Translation dominates wall-clock by far. Speedups not yet applied:
   CUDA stack conflicts with torch on Windows.
 - Click-through is via Qt's `WindowTransparentForInput`. On older Windows
   builds this may need a Win32 `WS_EX_TRANSPARENT` fallback.
-- 12 GB+ VRAM recommended (Qwen 7B 4-bit ~5 GB + EasyOCR ~1 GB + headroom).
+- 12 GB+ VRAM recommended (Qwen3 8B 4-bit ~8 GB + EasyOCR ~1 GB + headroom).
 - **Anti-cheat incompatibility.** dxcam + topmost overlay + capture-exclusion
   flag will trip Riot Vanguard, EAC, etc. Use it on single-player or non-game
   content (manhwa, VNs, YouTube) — not on competitive multiplayer titles.

@@ -14,6 +14,6 @@ LOG="logs/run-$(date +%Y%m%d-%H%M%S).log"
 # 2>&1: merge stderr into stdout
 # while read : prefix each line with HH:MM:SS.mmm
 # tee : write to both terminal and log file
-python -u main.py 2>&1 | while IFS= read -r line; do
+python -u src/main.py 2>&1 | while IFS= read -r line; do
     printf '%s %s\n' "$(date '+%H:%M:%S.%3N')" "$line"
 done | tee "$LOG"

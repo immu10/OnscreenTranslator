@@ -1,5 +1,6 @@
 import ctypes
 import os
+import re
 import threading
 import queue
 import collections
@@ -69,6 +70,15 @@ MIN_BOX_W = 16
 MIN_BOX_H = 10
 # OCR_UPSCALE / MONITOR_INDEX / crop ratios are now in settings.SETTINGS.
 
+# Matches the source language (Korean). Text with no characters in this range
+# is already in the target language (English) — translating it just produces
+# a near-duplicate or hallucinated label, so we skip it entirely.
+_SOURCE_LANG_RE = re.compile(r'[\uac00-\ud7a3]')
+
+
+def _needs_translation(text):
+    return bool(_SOURCE_LANG_RE.search(text))
+
 
 def group_boxes(boxes):
     n = len(boxes)
@@ -133,15 +143,50 @@ def iou(a, b):
     return inter / (aa + bb - inter)
 
 
+SELF_RECT_OVERLAP_RATIO = 0.3  # fraction of a detected box that must fall
+                                # inside our own overlay drawing to be treated
+                                # as "that's our own translation, not source text"
+
+
+def _overlaps_self_rect(box, self_rects):
+    """True if most of `box` sits inside one of the overlay's own drawn
+    rects. Used so that once the overlay is visible to screen capture (the
+    'show overlay in recordings' setting), the detector doesn't mistake its
+    own rendered labels/outlines for new source text to re-OCR/translate."""
+    (x1, y1), (x2, y2) = box
+    box_area = max(0, x2 - x1) * max(0, y2 - y1)
+    if box_area <= 0:
+        return False
+    for sx1, sy1, sx2, sy2 in self_rects:
+        ix1, iy1 = max(x1, sx1), max(y1, sy1)
+        ix2, iy2 = min(x2, sx2), min(y2, sy2)
+        inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+        if inter / box_area >= SELF_RECT_OVERLAP_RATIO:
+            return True
+    return False
+
+
 # Shared state — populated by main(), read by the worker threads.
 latest_frame = None
 latest_frame_lock = threading.Lock()
 stop_event = threading.Event()
-paused_event = threading.Event()
+paused_event = threading.Event()      # user-triggered, via the handle/tray menu
+capture_lost_event = threading.Event()  # auto-set when the screen capture
+                                         # backend is failing (locked session,
+                                         # no display, etc); auto-cleared on
+                                         # recovery. Kept separate from
+                                         # paused_event so a manual pause isn't
+                                         # silently undone by auto-recovery,
+                                         # and so recovery doesn't silently
+                                         # resume a user-requested pause.
+
+
+def _effectively_paused():
+    return paused_event.is_set() or capture_lost_event.is_set()
 
 
 def is_paused():
-    return paused_event.is_set()
+    return _effectively_paused()
 
 
 def toggle_pause():
@@ -169,10 +214,11 @@ box_log = None  # initialized in main()
 
 
 def detector_worker():
+    import ui  # already imported + initialized by main() before this thread starts
     prev_thumb = None
     was_paused = False
     while not stop_event.is_set():
-        if paused_event.is_set():
+        if _effectively_paused():
             was_paused = True
             stop_event.wait(0.1)
             continue
@@ -214,6 +260,10 @@ def detector_worker():
             ))
         grouped = group_boxes(raw)
 
+        self_rects = ui.get_self_rects()
+        if self_rects:
+            grouped = [b for b in grouped if not _overlaps_self_rect(b, self_rects)]
+
         with results_lock:
             prev = list(results)
 
@@ -244,9 +294,10 @@ def detector_worker():
             new_results.append((box, text, trans))
 
         with results_lock:
-            # If the user paused mid-detection, drop this pass's results so
-            # the overlay actually goes blank instead of getting re-populated.
-            if paused_event.is_set():
+            # If paused (by the user, or auto-paused on capture loss) mid-
+            # detection, drop this pass's results so the overlay actually
+            # goes blank instead of getting re-populated.
+            if _effectively_paused():
                 results.clear()
             else:
                 results[:] = new_results
@@ -281,18 +332,25 @@ def ocr_worker():
                 continue
 
             cached = False
-            with translation_cache_lock:
-                trans = translation_cache.get(text)
-                if trans is not None:
-                    cached = True
-            if not cached:
-                try:
-                    trans = translate(text)
-                except Exception:
-                    box_log.exception("translate failed for text=%r", text)
-                    trans = ""
+            already_target = not _needs_translation(text)
+            if already_target:
+                # Source already reads as the target language (e.g. OCR picked
+                # up English UI chrome) — no translation needed, and no label
+                # should be drawn repeating the same text.
+                trans = None
+            else:
                 with translation_cache_lock:
-                    translation_cache[text] = trans
+                    trans = translation_cache.get(text)
+                    if trans is not None:
+                        cached = True
+                if not cached:
+                    try:
+                        trans = translate(text)
+                    except Exception:
+                        box_log.exception("translate failed for text=%r", text)
+                        trans = ""
+                    with translation_cache_lock:
+                        translation_cache[text] = trans
             t_trans = _t()
 
             with results_lock:
@@ -310,17 +368,19 @@ def ocr_worker():
                     matched = False
             t_end = _t()
 
+            tag = "(already-target)" if already_target else ("(cache)" if cached else "        ")
             print(f"[ocr] wait={_ms(queued_at,t_pop):6.1f}ms "
                   f"recog={_ms(t_pop,t_recog):6.1f}ms "
                   f"trans={_ms(t_recog,t_trans):7.1f}ms"
-                  f"{' (cache)' if cached else '       '} "
+                  f" {tag} "
                   f"update={_ms(t_trans,t_end):5.1f}ms "
                   f"e2e={_ms(queued_at,t_end):7.1f}ms "
-                  f"matched={matched} text={text!r}",
+                  f"matched={matched} text={text!r} trans={trans!r}",
                   flush=True)
 
             box_log.info("ocr %s text=%r trans=%r",
-                         "cache" if cached else "new", text, trans)
+                         "already-target" if already_target else
+                         ("cache" if cached else "new"), text, trans)
         except Exception:
             box_log.exception("ocr_worker loop error")
 
@@ -339,23 +399,58 @@ def setup_logging():
     box_log = logging.getLogger("boxID")
 
 
+CAPTURE_LOST_THRESHOLD_S = 1.0   # how long get_frame() must fail continuously
+                                  # before we treat it as a real outage, not a blip
+CAPTURE_RETRY_INTERVAL_S = 5.0   # how often to try recreating the camera while lost
+
+
 def capture_worker(stream):
     """Continuously pulls frames from the screen stream and publishes the
-    latest one to `latest_frame` for the detector to consume."""
+    latest one to `latest_frame` for the detector to consume.
+
+    If the capture backend starts failing (e.g. the session got locked, or
+    there's briefly no display — dxcam/DXGI raises 'Access is denied' in that
+    case), this auto-pauses the pipeline instead of crashing the app, and
+    retries recreating the camera every CAPTURE_RETRY_INTERVAL_S seconds
+    until it succeeds, then auto-resumes."""
     global latest_frame
     while not stop_event.is_set():
-        try:
-            frame = stream.get_frame()
-        except Exception as e:
-            print(f"[capture] get_frame error: {type(e).__name__}: {e}",
-                  flush=True)
-            stop_event.wait(0.1)
+        frame = stream.get_frame()
+
+        if frame is not None:
+            # A good frame is the real proof capture is healthy again — only
+            # clear capture_lost_event here, not just because a recreate call
+            # didn't raise (DXGI can accept a new duplicator while the
+            # session is still locked, then fail again on the next frame).
+            if capture_lost_event.is_set():
+                capture_lost_event.clear()
+                print("[capture] screen access restored — resuming", flush=True)
+            with latest_frame_lock:
+                latest_frame = frame
             continue
-        if frame is None:
+
+        if stream.error_duration() <= CAPTURE_LOST_THRESHOLD_S:
+            # Just a normal "no new frame yet" moment, or a brief blip.
             stop_event.wait(0.005)
             continue
-        with latest_frame_lock:
-            latest_frame = frame
+
+        # Persistent real failure — auto-pause (distinct from a user pause)
+        # and retry recreating the camera on a slow, steady cadence instead
+        # of hammering a backend that's still locked/unavailable.
+        if not capture_lost_event.is_set():
+            capture_lost_event.set()
+            with results_lock:
+                results.clear()
+            print("[capture] screen access lost (locked session / no "
+                  "display?) — auto-paused, retrying every "
+                  f"{CAPTURE_RETRY_INTERVAL_S:.0f}s", flush=True)
+        try:
+            stream.stop()
+            stream.start()
+        except Exception as e:
+            print(f"[capture] recovery attempt failed: {type(e).__name__}: {e}",
+                  flush=True)
+        stop_event.wait(CAPTURE_RETRY_INTERVAL_S)
 
 
 def get_results_snapshot():
@@ -455,7 +550,16 @@ def main():
         crop_bottom_ratio=settings.SETTINGS["crop_bottom_ratio"],
         custom_region=settings.SETTINGS.get("custom_region"),
     )
-    stream.start()
+    while True:
+        try:
+            stream.start()
+            break
+        except Exception as e:
+            print(f"[main] capture unavailable at startup "
+                  f"({type(e).__name__}: {e}) — is the session locked / no "
+                  f"display? retrying in {CAPTURE_RETRY_INTERVAL_S:.0f}s",
+                  flush=True)
+            time.sleep(CAPTURE_RETRY_INTERVAL_S)
 
     capture_thread = threading.Thread(
         target=capture_worker, args=(stream,), daemon=True

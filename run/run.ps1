@@ -23,6 +23,6 @@ $env:PYTHONUTF8 = "1"
 chcp 65001 > $null
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
-cmd /c "python -u main.py 2>&1" | ForEach-Object {
+cmd /c "python -u src\main.py 2>&1" | ForEach-Object {
     "{0} {1}" -f (Get-Date -Format "HH:mm:ss.fff"), $_
 } | Tee-Object -FilePath $log

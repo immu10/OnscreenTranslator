@@ -12,6 +12,7 @@ in *capture-local* coordinates (matching the region the detector sees).
 """
 
 import ctypes
+import threading
 
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QSystemTrayIcon, QMenu,
@@ -24,32 +25,66 @@ from .settings import SettingsDialog, SETTINGS
 from .logs import open_logs
 
 
-# Win32 SetWindowDisplayAffinity flag: window is visible to user but invisible
-# to ALL screen-capture APIs (dxcam, OBS, Print Screen, etc).
+# Win32 SetWindowDisplayAffinity flags: window is visible to the user but can
+# be hidden from ALL screen-capture APIs (dxcam, OBS, Print Screen, etc).
 # Windows 10 version 2004+ only.
+WDA_NONE = 0x00000000
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
 
-def _exclude_from_capture(widget):
-    """Tell Windows that this window must not appear in any screen capture.
-    Prevents the dxcam pipeline from re-OCRing our own drawn translations."""
+def _set_capture_affinity(widget, exclude):
+    """Toggle whether this window appears in screen captures.
+
+    exclude=True: hidden from dxcam / OBS / Print Screen (app chrome like the
+    floating handle and dialogs always use this).
+    exclude=False: visible to recorders — used for the translation overlay
+    when the user wants labels to show up in a stream/recording. The detector
+    still has to avoid re-reading its own output in this case; that's handled
+    separately via coordinate exclusion in main.py, not by this flag."""
     try:
         hwnd = int(widget.winId())
-        ok = ctypes.windll.user32.SetWindowDisplayAffinity(
-            hwnd, WDA_EXCLUDEFROMCAPTURE
-        )
+        flag = WDA_EXCLUDEFROMCAPTURE if exclude else WDA_NONE
+        ok = ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, flag)
         if ok:
-            print(f"[ui] overlay excluded from screen capture (hwnd={hwnd})",
+            state = "excluded from" if exclude else "visible to"
+            print(f"[ui] overlay {state} screen capture (hwnd={hwnd})",
                   flush=True)
         else:
             err = ctypes.get_last_error()
             print(f"[ui] SetWindowDisplayAffinity failed (err={err}) — "
                   "needs Windows 10 build 19041+", flush=True)
     except Exception as e:
-        print(f"[ui] could not exclude window from capture: {e}", flush=True)
+        print(f"[ui] could not set window capture affinity: {e}", flush=True)
+
+
+def _exclude_from_capture(widget):
+    """Always-hidden case — app chrome (handle, dialogs), never toggled."""
+    _set_capture_affinity(widget, exclude=True)
+
 
 REPAINT_HZ = 30
 LABEL_PAD = 6           # gap between source box and translation label
+
+# The app only ever has one Overlay. main.py's detector_worker reads this
+# (via get_self_rects, below) to exclude the overlay's own drawn pixels from
+# re-detection — needed once "show overlay in recordings" makes the overlay
+# visible to dxcam's capture feed.
+_active_overlay_ref = {}
+_self_rects_lock = threading.Lock()
+_self_rects = []
+
+
+def get_self_rects():
+    """Rects (x1,y1,x2,y2) the overlay drew last paint, in capture-local
+    coords. Safe to call from any thread."""
+    with _self_rects_lock:
+        return list(_self_rects)
+
+
+def _rects_overlap(a, b):
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    return ax1 < bx2 and bx1 < ax2 and ay1 < by2 and by1 < ay2
 
 
 class Overlay(QWidget):
@@ -57,6 +92,7 @@ class Overlay(QWidget):
         super().__init__()
         self.results_getter = results_getter
         self._snapshot = []
+        _active_overlay_ref["v"] = self
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -97,6 +133,16 @@ class Overlay(QWidget):
         win_w = self.width()
         win_h = self.height()
 
+        # Seed the occupied-space list with every source box so a label never
+        # gets placed on top of another (possibly still-untranslated) box.
+        occupied = []
+        for box, _, _ in self._snapshot:
+            (bx1, by1), (bx2, by2) = box
+            if bx2 > bx1 and by2 > by1:
+                occupied.append((bx1, by1, bx2, by2))
+
+        drawn_rects = []  # this frame's outline + label rects, for self-exclusion
+
         for box, text, trans in self._snapshot:
             (x1, y1), (x2, y2) = box
             box_w = max(0, x2 - x1)
@@ -104,13 +150,15 @@ class Overlay(QWidget):
             if box_w == 0 or box_h == 0:
                 continue
 
-            # Draw box outline (helps see what was detected)
-            if show_outline:
-                painter.setPen(outline_pen)
-                painter.drawRect(x1, y1, box_w, box_h)
+            if trans is None:
+                # Source was already in the target language — nothing to
+                # translate or box, so skip drawing anything for it.
+                continue
 
             label = trans or text
             if not label:
+                # Still pending OCR/translation for this box — don't flash an
+                # outline before we even know if it'll need one.
                 continue
 
             # Font size scales with box height; clamped to a usable range.
@@ -130,24 +178,39 @@ class Overlay(QWidget):
             text_w = text_rect.width()
             text_h = text_rect.height()
 
-            # Prefer placement to the RIGHT of the box (centered vertically).
-            tx = x2 + LABEL_PAD
-            ty = y1 + (box_h - text_h) // 2
+            # Try placements in preference order — right, left, below, above —
+            # and take the first that clears window bounds AND doesn't land on
+            # top of another box's source text or a label already placed this
+            # frame. If none are clean, fall back to the right-side placement
+            # clamped on-screen (same as the old unconditional behavior).
+            candidates = [
+                (x2 + LABEL_PAD, y1 + (box_h - text_h) // 2),           # right
+                (x1 - LABEL_PAD - text_w, y1 + (box_h - text_h) // 2),  # left
+                (x1, y2 + LABEL_PAD),                                   # below
+                (x1, y1 - LABEL_PAD - text_h),                          # above
+            ]
+            tx, ty = candidates[0]
+            for cx, cy in candidates:
+                if cx < 0 or cy < 0 or cx + text_w > win_w or cy + text_h > win_h:
+                    continue
+                cand_rect = (cx, cy, cx + text_w, cy + text_h)
+                if any(_rects_overlap(cand_rect, occ) for occ in occupied):
+                    continue
+                tx, ty = cx, cy
+                break
 
-            # If right side overflows, try LEFT.
-            if tx + text_w + 6 > win_w:
-                tx = x1 - LABEL_PAD - text_w
-            # If left also overflows, place BELOW.
-            if tx < 0:
-                tx = x1
-                ty = y2 + LABEL_PAD
-                # If below overflows, place ABOVE.
-                if ty + text_h > win_h:
-                    ty = y1 - LABEL_PAD - text_h
-
-            # Final clamp so the label is always on-screen.
+            # Final clamp so the label is always on-screen even in the fallback.
             tx = max(0, min(tx, win_w - text_w - 6))
             ty = max(0, min(ty, win_h - text_h - 2))
+
+            label_rect = (tx - 4, ty - 2, tx + text_w + 4, ty + text_h + 2)
+            occupied.append(label_rect)  # later boxes avoid this label too
+
+            # Draw box outline (helps see what was detected)
+            if show_outline:
+                painter.setPen(outline_pen)
+                painter.drawRect(x1, y1, box_w, box_h)
+                drawn_rects.append((x1, y1, x2, y2))
 
             # Background panel for readability.
             painter.fillRect(
@@ -161,6 +224,11 @@ class Overlay(QWidget):
                 Qt.TextFlag.TextWordWrap | Qt.AlignmentFlag.AlignLeft,
                 label,
             )
+            drawn_rects.append(label_rect)
+
+        global _self_rects
+        with _self_rects_lock:
+            _self_rects = drawn_rects
 
 
 class FloatingButton(QWidget):
@@ -333,7 +401,15 @@ def run(monitor_index, region, results_getter, stop_event, restart_capture=None,
 
     overlay = Overlay(x, y, w, h, results_getter)
     overlay.show()
-    _exclude_from_capture(overlay)
+
+    def sync_overlay_capture_affinity():
+        """Apply the live 'show_overlay_in_recordings' setting to the overlay
+        window. Called on startup, after Settings is saved, and whenever the
+        overlay's HWND is re-realized (e.g. on reposition)."""
+        exclude = not SETTINGS.get("show_overlay_in_recordings", False)
+        _set_capture_affinity(overlay, exclude=exclude)
+
+    sync_overlay_capture_affinity()
 
     refs = {}  # hold strong refs so dialogs/icons aren't garbage-collected
 
@@ -356,14 +432,15 @@ def run(monitor_index, region, results_getter, stop_event, restart_capture=None,
         overlay.setGeometry(
             sg2.x() + rx1, sg2.y() + ry1, rx2 - rx1, ry2 - ry1,
         )
-        # Re-apply capture exclusion since the HWND may have been re-realized.
-        _exclude_from_capture(overlay)
+        # Re-apply capture affinity since the HWND may have been re-realized.
+        sync_overlay_capture_affinity()
         print(f"[ui] overlay moved to monitor #{mi} "
               f"at ({sg2.x()+rx1},{sg2.y()+ry1}) "
               f"size ({rx2-rx1}x{ry2-ry1})", flush=True)
 
     def on_settings_applied():
         """Called after the user clicks Save in SettingsDialog."""
+        sync_overlay_capture_affinity()
         if restart_capture is None:
             return
         new_region = restart_capture(

@@ -16,7 +16,8 @@ easyocr
 opencv-python
 dxcam
 PyQt6
-transformers==4.46.3
+# 4.51+ required for Qwen3 architecture support.
+transformers==4.51.3
 sentencepiece
 accelerate==1.1.1
 bitsandbytes==0.43.3

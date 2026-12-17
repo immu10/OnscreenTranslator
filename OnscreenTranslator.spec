@@ -45,7 +45,7 @@ for pkg in (
 
 # Hidden imports that PyInstaller occasionally misses.
 hiddenimports += collect_submodules("bitsandbytes")
-hiddenimports += collect_submodules("transformers.models.qwen2")
+hiddenimports += collect_submodules("transformers.models.qwen3")
 hiddenimports += [
     "PyQt6.sip",
     "PyQt6.QtCore", "PyQt6.QtGui", "PyQt6.QtWidgets",
@@ -56,8 +56,8 @@ block_cipher = None
 
 
 a = Analysis(
-    ["main.py"],
-    pathex=["."],
+    ["src/main.py"],
+    pathex=["src"],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,

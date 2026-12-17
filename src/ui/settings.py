@@ -36,6 +36,13 @@ DEFAULTS = {
     "font_size_max": 20,
 
     "ocr_upscale": 2.0,           # crop scale factor before recognition (live)
+
+    # If True, the overlay's translation labels are visible to screen
+    # recorders (OBS, Print Screen, etc.) instead of being excluded like the
+    # floating handle and dialogs. The detector still excludes the overlay's
+    # own drawn regions from re-detection via coordinate math, regardless of
+    # this setting (see main.py's self-rect filtering).
+    "show_overlay_in_recordings": False,
 }
 
 SETTINGS = dict(DEFAULTS)
@@ -301,6 +308,18 @@ class SettingsDialog(QDialog):
             lambda v: SETTINGS.__setitem__("ocr_upscale", v)
         )
         layout.addRow("OCR upscale (live):", self.upscale)
+
+        # Live: include overlay in screen recordings
+        self.record_cb = QCheckBox()
+        self.record_cb.setChecked(SETTINGS["show_overlay_in_recordings"])
+        self.record_cb.toggled.connect(
+            lambda v: SETTINGS.__setitem__("show_overlay_in_recordings", v)
+        )
+        layout.addRow("Show overlay in recordings:", self.record_cb)
+        layout.addRow(QLabel(
+            "<i>Lets OBS / screen capture see the translation labels. The "
+            "floating handle and this dialog stay hidden either way.</i>"
+        ))
 
         layout.addRow(QLabel("<i>All changes apply on Save.</i>"))
 

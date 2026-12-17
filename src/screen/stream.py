@@ -1,3 +1,5 @@
+import time
+
 import dxcam
 
 
@@ -13,6 +15,8 @@ class Stream:
         self.custom_region = custom_region   # (x1, y1, x2, y2) monitor-local, or None
         self.region = None    # the region we actually used, populated in start()
         self._camera = None
+        self._first_error_time = None  # when the current run of get_frame()
+                                        # failures started, or None if healthy
 
     def _compute_region(self, w, h):
         """Decide the dxcam region from current settings.
@@ -93,9 +97,23 @@ class Stream:
         if cam is None:
             return None
         try:
-            return cam.get_latest_frame()
-        except Exception:
+            frame = cam.get_latest_frame()
+            self._first_error_time = None  # healthy again
+            return frame
+        except Exception as e:
+            if self._first_error_time is None:
+                self._first_error_time = time.perf_counter()
+                print(f"[stream] get_latest_frame error: {type(e).__name__}: "
+                      f"{e} — will keep retrying", flush=True)
             return None
+
+    def error_duration(self):
+        """How long get_frame() has been failing continuously, in seconds.
+        0.0 while healthy (a normal 'no new frame yet' moment counts as
+        healthy — only real exceptions from the capture backend count)."""
+        if self._first_error_time is None:
+            return 0.0
+        return time.perf_counter() - self._first_error_time
 
     def __enter__(self):
         self.start()
